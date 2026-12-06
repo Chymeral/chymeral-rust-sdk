@@ -93,7 +93,7 @@ fn replays_the_vendored_clp_v2_1_fixture_corpus_through_the_public_client() {
     let corpus = load_fixture_corpus(FIXTURE_V2_1_BYTES, FIXTURE_V2_1_SHA256, 1);
     let (endpoint, host) = spawn_fixture_host(with_client_protocol_minor(
         vector(&corpus, "frame-presentation").frames.clone(),
-        4,
+        5,
     ));
     let mut client = Client::connect(
         &endpoint,
@@ -184,15 +184,24 @@ fn replays_the_vendored_clp_v2_1_fixture_corpus_through_the_public_client() {
 #[test]
 fn replays_the_vendored_clp_v2_4_scene_batch_fixture_through_the_public_client() {
     let corpus = load_fixture_corpus(FIXTURE_V2_4_BYTES, FIXTURE_V2_4_SHA256, 4);
-    let (endpoint, host) = spawn_fixture_host(vector(&corpus, "atomic-scene-batch").frames.clone());
+    let (endpoint, host) = spawn_fixture_host_after_rejections(
+        vector(&corpus, "atomic-scene-batch").frames.clone(),
+        &[5],
+    );
     let mut client = Client::connect(
         &endpoint,
         FIXTURE_TOKEN,
-        Capabilities::from([Capability::Scene, Capability::Text, Capability::SceneBatch]),
+        Capabilities::from([
+            Capability::Scene,
+            Capability::Text,
+            Capability::SceneBatch,
+            Capability::VectorPath,
+        ]),
     )
     .expect("v2.4 fixture handshake should succeed");
 
     assert_eq!(client.session().protocol_version.minor, 4);
+    assert!(!client.has_capability(Capability::VectorPath));
     assert!(client.has_capability(Capability::SceneBatch));
     let result = client
         .apply_scene_batch(
@@ -271,10 +280,434 @@ fn replays_the_vendored_clp_v2_4_scene_batch_fixture_through_the_public_client()
     join_host(host);
 }
 
+mod vector_paths {
+    use super::*;
+    use PathSegment::{Close, Cubic, Line, Move};
+    use chymeral_rust_sdk::{
+        NodeVisual, PathPaint, PathSegment, StrokeCap, StrokeJoin, StrokeStyle,
+    };
+
+    const LAYER: Option<SceneLayer> = Some(SceneLayer::Overlay);
+    const AMBER: [u8; 4] = [255, 177, 65, 255];
+
+    fn circle(r: f32, k: f32) -> Vec<PathSegment> {
+        vec![
+            Move { to: [r, 0.] },
+            Cubic {
+                c1: [r, k],
+                c2: [k, r],
+                to: [0., r],
+            },
+            Cubic {
+                c1: [-k, r],
+                c2: [-r, k],
+                to: [-r, 0.],
+            },
+            Cubic {
+                c1: [-r, -k],
+                c2: [-k, -r],
+                to: [0., -r],
+            },
+            Cubic {
+                c1: [k, -r],
+                c2: [r, -k],
+                to: [r, 0.],
+            },
+            Close,
+        ]
+    }
+
+    fn curve(x: f32) -> Vec<PathSegment> {
+        vec![
+            Move { to: [x - 3., 0.] },
+            Cubic {
+                c1: [x - 1., -2.],
+                c2: [x + 1., 2.],
+                to: [x + 3., 0.],
+            },
+        ]
+    }
+
+    fn path(x: f64, y: f64, segments: Vec<PathSegment>, paint: PathPaint) -> NodeInput {
+        NodeInput::Path {
+            properties: TextNodeProperties {
+                overlap_enabled: true,
+                ..TextNodeProperties::new(x, y)
+            },
+            segments,
+            paint,
+        }
+    }
+
+    fn rect(x: f64, overlap_enabled: bool) -> NodeInput {
+        NodeInput::Rectangle {
+            properties: NodeProperties {
+                overlap_enabled,
+                ..NodeProperties::new(x, 0., 1., 1.)
+            },
+            color: [255; 4],
+        }
+    }
+
+    fn styled(
+        width: f32,
+        start_cap: StrokeCap,
+        end_cap: StrokeCap,
+        join: StrokeJoin,
+        miter_limit: f32,
+    ) -> PathPaint {
+        PathPaint::StyledStroke {
+            color: AMBER,
+            width,
+            style: StrokeStyle {
+                start_cap,
+                end_cap,
+                join,
+                miter_limit,
+            },
+        }
+    }
+
+    fn paint_only(paint: PathPaint) -> NodeVisual {
+        NodeVisual::Path {
+            segments: None,
+            paint: Some(paint),
+        }
+    }
+
+    fn update_x(client: &mut Client, node: &NodeHandle, x: f64) {
+        assert_eq!(
+            client
+                .set_node(
+                    node,
+                    NodeChanges {
+                        properties: Some(NodePropertiesPatch {
+                            x: Some(x),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            None
+        );
+    }
+
+    fn update_visual(client: &mut Client, node: &NodeHandle, visual: NodeVisual) {
+        assert_eq!(
+            client
+                .set_node(
+                    node,
+                    NodeChanges {
+                        visual: Some(visual),
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+            None
+        );
+    }
+
+    fn expect_event(client: &mut Client, event: SceneEvent) {
+        assert_eq!(
+            client.next_notification().unwrap(),
+            Notification::Event(Event::Scene { event })
+        );
+    }
+
+    fn ring_and_open_curve(client: &mut Client) {
+        let mut contours = circle(24., 13.);
+        contours.extend(circle(12., 7.));
+        let ring = client
+            .create_node(
+                None,
+                LAYER,
+                path(
+                    0.,
+                    0.,
+                    contours,
+                    PathPaint::Fill {
+                        color: [38, 211, 176, 255],
+                    },
+                ),
+            )
+            .unwrap()
+            .node;
+        let open = client
+            .create_node(
+                None,
+                LAYER,
+                path(
+                    0.,
+                    0.,
+                    curve(0.),
+                    PathPaint::Stroke {
+                        width: 2.,
+                        color: AMBER,
+                    },
+                ),
+            )
+            .unwrap()
+            .node;
+        assert!(client.get_overlaps(&ring).unwrap().is_empty());
+        update_x(client, &open, 18.);
+        expect_event(
+            client,
+            SceneEvent::OverlapEnter {
+                first: ring.clone(),
+                second: open.clone(),
+            },
+        );
+        assert_eq!(
+            client.get_overlaps(&ring).unwrap().as_slice(),
+            std::slice::from_ref(&open)
+        );
+        update_visual(
+            client,
+            &open,
+            NodeVisual::Path {
+                segments: Some(curve(-18.)),
+                paint: None,
+            },
+        );
+        expect_event(
+            client,
+            SceneEvent::OverlapLeave {
+                first: ring.clone(),
+                second: open.clone(),
+            },
+        );
+        update_visual(
+            client,
+            &open,
+            paint_only(styled(
+                3.,
+                StrokeCap::Round,
+                StrokeCap::Square,
+                StrokeJoin::Bevel,
+                4.,
+            )),
+        );
+        assert!(client.get_overlaps(&open).unwrap().is_empty());
+        let sample = client
+            .create_node(None, LAYER, rect(18., true))
+            .unwrap()
+            .node;
+        expect_event(
+            client,
+            SceneEvent::OverlapEnter {
+                first: ring.clone(),
+                second: sample.clone(),
+            },
+        );
+        assert_eq!(client.get_overlaps(&sample).unwrap(), [ring]);
+    }
+
+    fn corner_alpha_batch(client: &mut Client) {
+        let image = client
+            .upload_image(ImageUpload::Rgba8 {
+                width: 2,
+                height: 1,
+                pixels: &[255, 255, 255, 127, 255, 255, 255, 128],
+            })
+            .unwrap();
+        let corner = path(
+            100.,
+            100.,
+            vec![
+                Move { to: [0., 80.] },
+                Line { to: [20., 0.] },
+                Line { to: [40., 80.] },
+            ],
+            styled(
+                20.,
+                StrokeCap::Square,
+                StrokeCap::Round,
+                StrokeJoin::Round,
+                4.,
+            ),
+        );
+        let miter = |limit| {
+            paint_only(styled(
+                20.,
+                StrokeCap::Butt,
+                StrokeCap::Butt,
+                StrokeJoin::Miter,
+                limit,
+            ))
+        };
+        let patch = |visual| SceneBatchNodeChanges {
+            visual: Some(visual),
+            ..Default::default()
+        };
+        let created = client
+            .apply_scene_batch(
+                SceneBatch::new()
+                    .create_node("corner", None, LAYER, corner)
+                    .set_node(BatchNodeRef::alias("corner"), patch(miter(2.25))),
+            )
+            .unwrap();
+        assert_eq!(
+            created.operations,
+            [
+                SceneBatchOperationResult::Created {
+                    alias: "corner".into()
+                },
+                SceneBatchOperationResult::Updated { text_metrics: None }
+            ]
+        );
+        let corner = &created.nodes["corner"].node;
+        let mask = client
+            .create_node(
+                None,
+                LAYER,
+                NodeInput::Image {
+                    properties: NodeProperties {
+                        overlap_enabled: true,
+                        ..NodeProperties::new(118., 70., 16., 1.)
+                    },
+                    image,
+                    opacity: 1.,
+                    contact_shape: ImageContactShape::Alpha { threshold: 128 },
+                },
+            )
+            .unwrap()
+            .node;
+        assert!(client.get_overlaps(&mask).unwrap().is_empty());
+        update_x(client, &mask, 110.);
+        expect_event(
+            client,
+            SceneEvent::OverlapEnter {
+                first: corner.clone(),
+                second: mask.clone(),
+            },
+        );
+        assert_eq!(
+            client.get_overlaps(&mask).unwrap().as_slice(),
+            std::slice::from_ref(corner)
+        );
+        let invalid = SceneBatch::new()
+            .set_node(corner, patch(miter(2.)))
+            .set_node(
+                corner,
+                patch(NodeVisual::Path {
+                    segments: Some(vec![]),
+                    paint: None,
+                }),
+            );
+        assert!(
+            matches!(client.apply_scene_batch(invalid), Err(Error::Command{code,message,..})
+            if code=="invalid_node_change" && message=="scene batch operation 1 failed: path needs 1 to 32 segments")
+        );
+        assert_eq!(
+            client.get_overlaps(&mask).unwrap().as_slice(),
+            std::slice::from_ref(corner)
+        );
+        update_visual(client, corner, miter(2.));
+        expect_event(
+            client,
+            SceneEvent::OverlapLeave {
+                first: corner.clone(),
+                second: mask.clone(),
+            },
+        );
+        assert!(client.get_overlaps(&mask).unwrap().is_empty());
+    }
+
+    fn unavailable(client: &mut Client) {
+        assert!(!client.has_capability(Capability::VectorPath));
+        let paint = PathPaint::Stroke {
+            width: 2.,
+            color: AMBER,
+        };
+        let probe = NodeInput::Path {
+            properties: TextNodeProperties::new(0., 0.),
+            segments: curve(0.),
+            paint: paint.clone(),
+        };
+        assert!(matches!(
+            client.create_node(None, LAYER, probe.clone()),
+            Err(Error::CapabilityNotGranted(Capability::VectorPath))
+        ));
+        assert!(matches!(
+            client.apply_scene_batch(SceneBatch::new().create_node("probe", None, LAYER, probe)),
+            Err(Error::CapabilityNotGranted(Capability::VectorPath))
+        ));
+        let plain = client
+            .create_node(None, LAYER, rect(0., false))
+            .unwrap()
+            .node;
+        assert!(matches!(
+            client.set_node(
+                &plain,
+                NodeChanges {
+                    visual: Some(paint_only(paint)),
+                    ..Default::default()
+                }
+            ),
+            Err(Error::CapabilityNotGranted(Capability::VectorPath))
+        ));
+    }
+
+    #[test]
+    fn replays_the_frozen_v2_5_vector_path_corpus() {
+        let corpus = load_fixture_corpus(
+            include_str!("../fixtures/clp/v2.5/fixtures.json"),
+            include_str!("../fixtures/clp/v2.5/SHA256SUMS"),
+            5,
+        );
+        type Scenario = (&'static str, &'static [Capability], fn(&mut Client));
+        let cases: &[Scenario] = &[
+            (
+                "ring-and-open-curve",
+                &[
+                    Capability::Scene,
+                    Capability::Overlap,
+                    Capability::VectorPath,
+                ],
+                ring_and_open_curve,
+            ),
+            (
+                "corner-alpha-batch",
+                &[
+                    Capability::Scene,
+                    Capability::Images,
+                    Capability::Overlap,
+                    Capability::SceneBatch,
+                    Capability::VectorPath,
+                ],
+                corner_alpha_batch,
+            ),
+            (
+                "vector-capability-unavailable",
+                &[
+                    Capability::Scene,
+                    Capability::SceneBatch,
+                    Capability::VectorPath,
+                ],
+                unavailable,
+            ),
+        ];
+        assert_eq!(cases.len(), corpus.vectors.len());
+        for &(id, capabilities, exercise) in cases {
+            let (endpoint, host) = spawn_fixture_host(vector(&corpus, id).frames.clone());
+            let mut client = Client::connect(
+                &endpoint,
+                FIXTURE_TOKEN,
+                capabilities.iter().copied().collect(),
+            )
+            .unwrap();
+            exercise(&mut client);
+            assert_eq!(client.close().unwrap(), CloseReason::ClientRequested);
+            join_host(host);
+        }
+    }
+}
+
 fn replay_window_metadata(corpus: &FixtureCorpus) {
     let (endpoint, host) = spawn_fixture_host(with_client_protocol_minor(
         vector(corpus, "application-window-metadata").frames.clone(),
-        4,
+        5,
     ));
     let mut client = Client::connect(
         &endpoint,
@@ -624,8 +1057,7 @@ fn connect_fixture_session(
             .chain(vector(corpus, vector_id).frames.iter().cloned())
             .collect()
     };
-    let (endpoint, host) =
-        spawn_fixture_host_with_legacy_fallback(frames, corpus.protocol.minor == 0);
+    let (endpoint, host) = spawn_fixture_host_after_rejections(frames, &[5, 4]);
     let client = Client::connect(&endpoint, FIXTURE_TOKEN, Capabilities::all())
         .expect("fixture handshake should succeed");
     (client, host)
@@ -654,12 +1086,12 @@ fn with_client_protocol_minor(mut frames: Vec<FixtureFrame>, minor: u16) -> Vec<
 fn spawn_fixture_host(
     frames: Vec<FixtureFrame>,
 ) -> (String, JoinHandle<std::result::Result<(), String>>) {
-    spawn_fixture_host_with_legacy_fallback(frames, false)
+    spawn_fixture_host_after_rejections(frames, &[])
 }
 
-fn spawn_fixture_host_with_legacy_fallback(
+fn spawn_fixture_host_after_rejections(
     frames: Vec<FixtureFrame>,
-    legacy_fallback: bool,
+    rejected_minors: &'static [u64],
 ) -> (String, JoinHandle<std::result::Result<(), String>>) {
     let endpoint = format!(
         "chymeral-rust-sdk-fixture-{}-{}",
@@ -675,7 +1107,7 @@ fn spawn_fixture_host_with_legacy_fallback(
         .create_sync()
         .expect("fixture listener must start");
     let host = thread::spawn(move || {
-        if legacy_fallback {
+        for &minor in rejected_minors {
             let mut stream = listener
                 .accept()
                 .map_err(|error| format!("fixture fallback accept failed: {error}"))?;
@@ -687,14 +1119,14 @@ fn spawn_fixture_host_with_legacy_fallback(
                 format!("fixture fallback received invalid hello JSON: {error}")
             })?;
             if message_type(&hello)? != "hello"
-                || hello.pointer("/protocol/minor").and_then(Value::as_u64) != Some(4)
+                || hello.pointer("/protocol/minor").and_then(Value::as_u64) != Some(minor)
             {
-                return Err("fixture fallback expected a CLP v2.4 hello".to_owned());
+                return Err(format!("fixture fallback expected a CLP v2.{minor} hello"));
             }
             let rejection = serde_json::json!({
                 "type": "error",
-                "code": "unsupported_version",
-                "message": "fixture host only supports CLP v2.0"
+                "code": if minor == 5 { "invalid_message" } else { "unsupported_version" },
+                "message": "fixture host rejected hello"
             });
             let rejection = serde_json::to_vec(&rejection)
                 .map_err(|error| format!("fixture fallback error encode failed: {error}"))?;

@@ -5,6 +5,31 @@
     use serde_json::json;
 
     #[test]
+    fn stroke_paint_round_trips_both_wire_forms() {
+        let legacy = PathPaint::Stroke {
+            width: 5.,
+            color: [255; 4],
+        };
+        let styled = PathPaint::StyledStroke {
+            width: 5.,
+            color: [255; 4],
+            style: StrokeStyle {
+                start_cap: StrokeCap::Square,
+                ..Default::default()
+            },
+        };
+        for paint in [legacy, styled] {
+            let wire = serde_json::to_value(&paint).unwrap();
+            assert_eq!(wire["kind"], "stroke");
+            assert_eq!(
+                wire.get("style").is_some(),
+                matches!(paint, PathPaint::StyledStroke { .. })
+            );
+            assert_eq!(serde_json::from_value::<PathPaint>(wire).unwrap(), paint);
+        }
+    }
+
+    #[test]
     fn serializes_a_v2_hello_with_deterministic_capabilities() {
         let message = WireClientMessage::Hello {
             protocol: CLP_PROTOCOL_VERSION,
@@ -17,7 +42,7 @@
             serde_json::to_value(message).unwrap(),
             json!({
                 "type": "hello",
-                "protocol": { "major": 2, "minor": 4 },
+                "protocol": { "major": 2, "minor": 5 },
                 "token": "secret",
                 "capabilities": ["scene", "timing"]
             })
@@ -576,11 +601,11 @@
     #[test]
     fn decodes_overlap_and_close_notifications() {
         let event: WireHostMessage = serde_json::from_value(json!({
-            "type": "event",
-            "session_id": "session-1",
-            "event": { "kind": "scene", "event": { "kind": "overlap_enter", "first": "node-2", "second": "node-3" } }
-        }))
-        .unwrap();
+                "type": "event",
+                "session_id": "session-1",
+                "event": { "kind": "scene", "event": { "kind": "overlap_enter", "first": "node-2", "second": "node-3" } }
+            }))
+            .unwrap();
         let WireHostMessage::Event {
             event:
                 Event::Scene {

@@ -30,6 +30,20 @@ documentation on [docs.rs](https://docs.rs/chymeral-rust-sdk). The matching
 records its human-readable release notes. Use a local path dependency while
 developing changes against this repository.
 
+## Retained paths on current-dev (CLP v2.5)
+
+Request `Capability::Scene` and `Capability::VectorPath`. `Capabilities::all()`
+includes both. Check `client.has_capability(Capability::VectorPath)` when
+an application also supports v2.4 hosts. With a grant, create `NodeInput::Path`
+using `TextNodeProperties` for the origin, a `Vec<PathSegment>` and a `PathPaint`.
+Choose `Fill` for an even-odd fill, `Stroke` for the default outline, or
+`StyledStroke` with `StrokeStyle` for individual caps, joins and miter limit.
+Edit the same handle with `NodeChanges::visual` set to `Some(NodeVisual::Path { segments, paint })`.
+Each field is optional. Batches containing paths also require `SceneBatch`.
+
+The [ring and curve example](examples/clp_vector_probe.rs) runs with
+`cargo run --example clp_vector_probe` inside a development host.
+
 ## What it provides
 
 - `Client::connect_from_env`, which uses the endpoint and token inherited from
@@ -143,6 +157,7 @@ protocol version, session identifier, granted capabilities, and launch context.
 | Atomic batches | `SceneBatch`, `SceneBatchOperation`, `BatchNodeRef`, `apply_scene_batch` |
 | Images | `upload_image`, `remove_image`, `ImageUpload`, `ImageHandle` |
 | Text | `NodeInput::Text`, `NodeChanges::text`, `NodeChanges::text_style` |
+| Vector paths | `Capability::VectorPath`, `NodeInput::Path`, `NodeVisual::Path`, `PathSegment`, `PathPaint`, `StrokeStyle` |
 | Interaction | `ImageContactShape`, `NodeProperties::input_passthrough`, overlap queries |
 | External drop | `Capability::ExternalDrop`, `external_drop_enabled`, `SceneEvent::ExternalDrop` |
 | Frame presentation | `Capability::Presentation`, `present_scene`, `present_scene_with_id` |
@@ -288,7 +303,7 @@ let presentation_id = client.present_scene([
 ```
 
 Each packet has one through 256 distinct owned nodes and changes only `x`, `y`,
-`width`, and `height`; intrinsic text permits only `x` and `y`. The SDK rejects
+`width`, and `height`. Text and path nodes permit only `x` and `y`. The SDK rejects
 empty, duplicate, non-finite, oversized, and over-64-KiB packets before it
 writes them. The host validates ownership and the complete packet atomically at
 its renderer boundary.
@@ -299,11 +314,12 @@ do not wait for one status per high-rate input sample. `Presented` reaches the
 host presentation call, not confirmed monitor scanout. Keep creates, removes,
 style changes, hierarchy changes, and other ordered work on `set_node`.
 
-`Client::connect` first requests CLP v2.4. If a compatible earlier host rejects
-that lifecycle request, it reconnects once with its conservative compatibility
-profile and omits advanced capabilities. Operations outside the granted set
-return `CapabilityNotGranted`; the SDK never expands a presentation packet or
-scene batch into individual `set_node` commands.
+`Client::connect` first requests CLP v2.5. A hello rejected with
+`unsupported_version` or `invalid_message` is retried at v2.4 without
+`vector_path`. If the v2.4 hello is also rejected for compatibility, the SDK
+tries v2.0 without `scene_batch`, `presentation` or `window_metadata`.
+Authentication failures and errors after initialization propagate to the caller.
+The session exposes the negotiated version and capabilities.
 
 ## Application window metadata
 
@@ -380,14 +396,11 @@ update, title-only preservation, explicit metadata clearing when that capability
 is granted, and a clean close. It must return to the same terminal without
 closing it.
 
-The host repository maintains the language-neutral
-[CLP v2.4 fixture corpus](https://github.com/Chymeral/chymeral/tree/main/protocol/fixtures/v2.4).
-This crate vendors its byte-checked snapshot in `fixtures/clp/v2.4`, including
-`SHA256SUMS`, and replays it through the public client and an independent fake
-host. It verifies the complete current lifecycle, capability, scene,
-presentation, metadata, and `SceneBatch` contract. The repository also retains
-compatibility regression vectors internally; the public v2.4 corpus remains the
-canonical reference for SDK authors. These checks complement focused fake-host
+The SDK replays the versioned v2.0, v2.1, v2.4 and v2.5 transcripts through
+its public client. The `fixtures/clp/v2.5` snapshot covers path edits, precise
+overlap, stroke styles and a missing capability. Its `SHA256SUMS` matches
+the [host corpus](https://github.com/Chymeral/chymeral/tree/current-dev/protocol/fixtures/v2.5).
+These checks complement focused fake-host
 tests and the live conformance executable.
 
 For interactive scene validation in a graphical Chymeral session, run:

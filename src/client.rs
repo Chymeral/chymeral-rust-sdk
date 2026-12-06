@@ -1,7 +1,7 @@
 // Synchronous public Client lifecycle and command orchestration.
 // Textual inclusion keeps the documented public API at the crate root.
 
-/// A synchronous CLP v2.4 client with one-time CLP v2.0 fallback.
+/// A synchronous CLP v2.5 client with CLP v2.4 and v2.0 compatibility.
 ///
 /// `connect_from_env` completes the `hello → init → init_complete → start →
 /// started` handshake. Its returned [`SessionInfo`] preserves the data from
@@ -36,39 +36,36 @@ impl Client {
                 "the CLP token may not be empty".to_owned(),
             ));
         }
-        match Self::connect_once(
-            endpoint,
-            token,
-            requested_capabilities.clone(),
-            CLP_PROTOCOL_VERSION,
-        ) {
-            Err(Error::Host { code, .. })
-                if code == "unsupported_version" || code == "invalid_message" =>
-            {
-                // CLP v2.0 hosts predate the v2.1 presentation and window
-                // metadata capabilities plus v2.4 scene batches, and may
-                // reject either newer enum value before version negotiation.
-                // Reconnect exactly once with the frozen v2.0 capability set.
-                Self::connect_once(
-                    endpoint,
-                    token,
-                    requested_capabilities
-                        .without(Capability::Presentation)
-                        .without(Capability::WindowMetadata)
-                        .without(Capability::SceneBatch),
-                    CLP_PROTOCOL_V2_0,
-                )
+        let mut capabilities = requested_capabilities;
+        for version in [CLP_PROTOCOL_VERSION, CLP_PROTOCOL_V2_4, CLP_PROTOCOL_V2_0] {
+            if version == CLP_PROTOCOL_V2_4 {
+                capabilities = capabilities.without(Capability::VectorPath);
+            } else if version == CLP_PROTOCOL_V2_0 {
+                capabilities = capabilities
+                    .without(Capability::SceneBatch)
+                    .without(Capability::Presentation)
+                    .without(Capability::WindowMetadata);
             }
-            result => result,
+            match Self::hello(endpoint, token, &capabilities, version) {
+                Ok((stream, reader, session)) => return Self::start(stream, reader, session),
+                Err(Error::Host { code, .. })
+                    if version != CLP_PROTOCOL_V2_0
+                        && (code == "unsupported_version" || code == "invalid_message") =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
+        unreachable!("the final hello always returns")
     }
 
-    fn connect_once(
+    fn hello(
         endpoint: &str,
         token: &str,
-        requested_capabilities: Capabilities,
+        requested_capabilities: &Capabilities,
         requested_protocol: ProtocolVersion,
-    ) -> Result<Self> {
+    ) -> Result<(LocalSocketStream, FrameReader, SessionInfo)> {
         let name = endpoint
             .to_ns_name::<GenericNamespaced>()
             .map_err(|error| Error::InvalidInput(format!("invalid CLP endpoint: {error}")))?;
@@ -107,13 +104,25 @@ impl Client {
                 "host negotiated unsupported version {protocol}; requested {requested_protocol}"
             )));
         }
+        let mut granted: Capabilities = capabilities.into_iter().collect();
+        if protocol.minor < 5 || !requested_capabilities.contains(Capability::VectorPath) {
+            granted = granted.without(Capability::VectorPath);
+        }
         let session = SessionInfo {
             protocol_version: protocol,
             session_id,
-            capabilities: capabilities.into_iter().collect(),
+            capabilities: granted,
             context,
         };
 
+        Ok((stream, reader, session))
+    }
+
+    fn start(
+        mut stream: LocalSocketStream,
+        mut reader: FrameReader,
+        session: SessionInfo,
+    ) -> Result<Self> {
         write_json(&mut stream, &WireClientMessage::InitComplete)?;
         let start = read_json(&mut stream, &mut reader)?;
         match start {
@@ -719,6 +728,10 @@ impl Client {
                 self.validate_image_contact_shape(*contact_shape)?;
                 self.require_node_properties(properties)
             }
+            NodeInput::Path { properties, .. } => {
+                self.require(Capability::VectorPath)?;
+                self.require_text_properties(properties)
+            }
             NodeInput::Text { properties, .. } => {
                 self.require(Capability::Text)?;
                 self.require_text_properties(properties)
@@ -734,6 +747,14 @@ impl Client {
             }
             if properties.external_drop_enabled.is_some() {
                 self.require(Capability::ExternalDrop)?;
+            }
+        }
+        if let Some(NodeVisual::Path { segments, paint }) = &changes.visual {
+            self.require(Capability::VectorPath)?;
+            if segments.is_none() && paint.is_none() {
+                return Err(Error::InvalidInput(
+                    "path update requires segments or paint".into(),
+                ));
             }
         }
         if let Some(NodeVisual::Image { contact_shape, .. }) = &changes.visual {
@@ -858,6 +879,14 @@ impl Client {
                 self.require(Capability::ExternalDrop)?;
             }
         }
+        if let Some(NodeVisual::Path { segments, paint }) = &changes.visual {
+            self.require(Capability::VectorPath)?;
+            if segments.is_none() && paint.is_none() {
+                return Err(Error::InvalidInput(
+                    "path update requires segments or paint".into(),
+                ));
+            }
+        }
         if let Some(NodeVisual::Image { contact_shape, .. }) = &changes.visual {
             self.require(Capability::Images)?;
             self.validate_image_contact_shape(*contact_shape)?;
@@ -925,4 +954,3 @@ impl Client {
         presentation_id
     }
 }
-

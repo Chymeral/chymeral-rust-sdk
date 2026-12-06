@@ -1,4 +1,4 @@
-//! A synchronous, dependency-light reference client for CLP v2.4.
+//! A synchronous, dependency-light reference client for CLP v2.5.
 //!
 //! The crate speaks only the public Chymeral Link Protocol. It neither imports
 //! Chymeral internals nor creates a graphics window of its own.
@@ -26,7 +26,8 @@ pub const TOKEN_ENV: &str = "CHYMERAL_CLP_TOKEN";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// The newest CLP version implemented by this SDK.
-pub const CLP_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 4);
+pub const CLP_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2, 5);
+const CLP_PROTOCOL_V2_4: ProtocolVersion = ProtocolVersion::new(2, 4);
 const CLP_PROTOCOL_V2_0: ProtocolVersion = ProtocolVersion::new(2, 0);
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const IO_STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -96,6 +97,8 @@ pub enum Capability {
     WindowMetadata,
     /// Bounded atomic construction or revision of retained scene structure.
     SceneBatch,
+    /// Retained vector paths with negotiated CLP v2.5 scene commands.
+    VectorPath,
 }
 
 /// A deterministic set of negotiated or requested capabilities.
@@ -108,7 +111,7 @@ impl Capabilities {
         Self::default()
     }
 
-    /// Every capability implemented by this SDK.
+    /// All capabilities supported by this SDK.
     pub fn all() -> Self {
         Self::from([
             Capability::Scene,
@@ -121,6 +124,7 @@ impl Capabilities {
             Capability::Presentation,
             Capability::WindowMetadata,
             Capability::SceneBatch,
+            Capability::VectorPath,
         ])
     }
 
@@ -607,10 +611,136 @@ impl Display for PresentationId {
     }
 }
 
+/// A local-space segment in a retained vector path.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PathSegment {
+    Move {
+        to: [f32; 2],
+    },
+    Line {
+        to: [f32; 2],
+    },
+    Cubic {
+        c1: [f32; 2],
+        c2: [f32; 2],
+        to: [f32; 2],
+    },
+    Close,
+}
+
+/// Shape at one end of each open subpath.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+/// Shape where two consecutive segments meet, including a closed subpath's seam.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeJoin {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StrokeStyle {
+    pub start_cap: StrokeCap,
+    pub end_cap: StrokeCap,
+    pub join: StrokeJoin,
+    /// Maximum corner-to-tip distance in stroke widths before a miter becomes a bevel.
+    pub miter_limit: f32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            start_cap: StrokeCap::Butt,
+            end_cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 4.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", from = "WirePathPaint")]
+pub enum PathPaint {
+    Fill {
+        color: [u8; 4],
+    },
+    Stroke {
+        color: [u8; 4],
+        width: f32,
+    },
+    /// A stroke with explicit geometry options on the same CLP paint.
+    #[serde(rename = "stroke")]
+    StyledStroke {
+        color: [u8; 4],
+        width: f32,
+        style: StrokeStyle,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WirePathPaint {
+    Fill {
+        color: [u8; 4],
+    },
+    Stroke {
+        color: [u8; 4],
+        width: f32,
+        #[serde(default, deserialize_with = "deserialize_present_style")]
+        style: Option<StrokeStyle>,
+    },
+}
+
+fn deserialize_present_style<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<StrokeStyle>, D::Error> {
+    StrokeStyle::deserialize(deserializer).map(Some)
+}
+
+impl From<WirePathPaint> for PathPaint {
+    fn from(paint: WirePathPaint) -> Self {
+        match paint {
+            WirePathPaint::Fill { color } => Self::Fill { color },
+            WirePathPaint::Stroke {
+                color,
+                width,
+                style: None,
+            } => Self::Stroke { color, width },
+            WirePathPaint::Stroke {
+                color,
+                width,
+                style: Some(style),
+            } => Self::StyledStroke {
+                color,
+                width,
+                style,
+            },
+        }
+    }
+}
+
 /// Complete node data used by [`Client::create_node`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeInput {
+    /// Retained geometry with intrinsic bounds.
+    Path {
+        properties: TextNodeProperties,
+        segments: Vec<PathSegment>,
+        paint: PathPaint,
+    },
     /// A node without visible content.
     Empty {
         /// Complete rectangle properties.
@@ -649,6 +779,15 @@ pub enum NodeInput {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeVisual {
+    /// Edit an existing vector path. Omitted fields retain their current values.
+    Path {
+        /// Complete replacement segment sequence in local coordinates.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        segments: Option<Vec<PathSegment>>,
+        /// Complete replacement fill or stroke.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paint: Option<PathPaint>,
+    },
     /// A node without visible content.
     Empty,
     /// A solid RGBA8 rectangle.

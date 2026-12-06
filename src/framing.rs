@@ -207,16 +207,10 @@ fn read_disconnected(error: &io::Error) -> bool {
 }
 
 fn read_would_block(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::WouldBlock {
+    #[cfg(target_os = "windows")]
+    if error.raw_os_error() == Some(232) {
         return true;
     }
-    #[cfg(target_os = "windows")]
-    {
-        error.raw_os_error() == Some(232)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
+    error.kind() == io::ErrorKind::WouldBlock
 }
 
