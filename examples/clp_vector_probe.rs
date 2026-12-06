@@ -1,7 +1,8 @@
 use chymeral_rust_sdk::{
     Capability, Client, Event, ImageContactShape, ImageUpload, NodeChanges, NodeHandle, NodeInput,
     NodeProperties, NodePropertiesPatch, NodeVisual, Notification, PathPaint, PathSegment,
-    SceneEvent, SceneLayer, StrokeCap, StrokeJoin, StrokeStyle, Subscription, TextNodeProperties,
+    SceneBatch, SceneEvent, SceneLayer, StrokeCap, StrokeJoin, StrokeStyle, Subscription,
+    TextNodeProperties,
 };
 
 fn circle(r: f32) -> Vec<PathSegment> {
@@ -374,8 +375,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Open curve caps, corner joins and miter cutoff passed");
         return Ok(());
     }
+    let batched = std::env::args().any(|arg| arg == "--scene-batch");
     let overlap = std::env::args().any(|arg| arg == "--overlap");
     let mut requested = vec![Capability::Scene, Capability::Input, Capability::VectorPath];
+    if batched {
+        requested.push(Capability::SceneBatch);
+    }
     if overlap {
         requested.extend([Capability::Images, Capability::Overlap]);
     }
@@ -439,60 +444,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Background received the click");
                 }
                 if target == ring {
-                    client.set_node(
-                        &ring,
-                        NodeChanges {
-                            properties: Some(NodePropertiesPatch {
-                                x: Some(165.),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                    )?;
+                    let origin = NodePropertiesPatch {
+                        x: Some(165.),
+                        ..Default::default()
+                    };
                     let mut segments = circle(75.);
                     segments.extend(circle(18.));
-                    client.set_node(
-                        &ring,
-                        NodeChanges {
+                    let paint = PathPaint::Fill {
+                        color: [223, 80, 108, 255],
+                    };
+                    let curve_change = NodeChanges {
+                        visual: Some(NodeVisual::Path {
+                            segments: Some(vec![
+                                PathSegment::Move { to: [0., 35.] },
+                                PathSegment::Cubic {
+                                    c1: [45., -75.],
+                                    c2: [95., 145.],
+                                    to: [150., 35.],
+                                },
+                            ]),
+                            paint: Some(PathPaint::Stroke {
+                                width: 24.,
+                                color: [85, 160, 255, 255],
+                            }),
+                        }),
+                        ..Default::default()
+                    };
+                    if batched {
+                        let ring_change = NodeChanges {
+                            properties: Some(origin),
                             visual: Some(NodeVisual::Path {
                                 segments: Some(segments),
-                                paint: None,
+                                paint: Some(paint),
                             }),
                             ..Default::default()
-                        },
-                    )?;
-                    client.set_node(
-                        &ring,
-                        NodeChanges {
-                            visual: Some(NodeVisual::Path {
-                                segments: None,
-                                paint: Some(PathPaint::Fill {
-                                    color: [223, 80, 108, 255],
+                        };
+                        client.apply_scene_batch(
+                            SceneBatch::new()
+                                .set_node(&ring, ring_change.into())
+                                .set_node(&curve, curve_change.into()),
+                        )?;
+                    } else {
+                        client.set_node(
+                            &ring,
+                            NodeChanges {
+                                properties: Some(origin),
+                                ..Default::default()
+                            },
+                        )?;
+                        client.set_node(
+                            &ring,
+                            NodeChanges {
+                                visual: Some(NodeVisual::Path {
+                                    segments: Some(segments),
+                                    paint: None,
                                 }),
-                            }),
-                            ..Default::default()
-                        },
-                    )?;
-                    client.set_node(
-                        &curve,
-                        NodeChanges {
-                            visual: Some(NodeVisual::Path {
-                                segments: Some(vec![
-                                    PathSegment::Move { to: [0., 35.] },
-                                    PathSegment::Cubic {
-                                        c1: [45., -75.],
-                                        c2: [95., 145.],
-                                        to: [150., 35.],
-                                    },
-                                ]),
-                                paint: Some(PathPaint::Stroke {
-                                    width: 24.,
-                                    color: [85, 160, 255, 255],
+                                ..Default::default()
+                            },
+                        )?;
+                        client.set_node(
+                            &ring,
+                            NodeChanges {
+                                visual: Some(NodeVisual::Path {
+                                    segments: None,
+                                    paint: Some(paint),
                                 }),
-                            }),
-                            ..Default::default()
-                        },
-                    )?;
+                                ..Default::default()
+                            },
+                        )?;
+                        client.set_node(&curve, curve_change)?;
+                    }
                     println!("Updated the ring and curve");
                 }
                 if target == curve {

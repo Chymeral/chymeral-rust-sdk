@@ -42,7 +42,12 @@ Edit the same handle with `NodeChanges::visual` set to `Some(NodeVisual::Path { 
 Each field is optional. Batches containing paths also require `SceneBatch`.
 
 The [ring and curve example](examples/clp_vector_probe.rs) runs with
-`cargo run --example clp_vector_probe` inside a development host.
+`cargo run --example clp_vector_probe` inside a development host. Run
+`cargo run --example clp_vector_probe -- --scene-batch` to update both paths
+in one atomic batch. Across 20 pairs per environment, batching reduced median
+click-to-present latency by 61.1% on the VAIO, 49.8% on Windows and 54.1% on
+WSL 2/X11. The [host acceptance report](https://github.com/Chymeral/chymeral/blob/current-dev/tests/acceptance/m27-linux/README.md#resultados-de-latencia)
+includes absolute timings and p95 values.
 
 ## What it provides
 
